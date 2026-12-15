@@ -1,0 +1,19 @@
+{
+  "name": "splitorbit",
+  "version": "0.1.0",
+  "description": "Atomic revenue-split payments on Stellar: one multi-operation transaction, exact basis-point allocation down to the last stroop.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node src/demo.js",
+    "split": "node src/cli.js",
+    "verify": "node src/verify.js"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "^13.3.0"
+  }
+}
