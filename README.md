@@ -119,12 +119,20 @@ npm run verify -- <transaction-hash>
 
 ## Testnet proof
 
-`npm run demo` performs the full split on Stellar testnet: fresh
-Friendbot-funded accounts, one atomic transaction paying three recipients
-7.7777777 XLM in total at 50/30/20 basis-point shares, then two independent
-checks (recipient balance deltas and the payment operations Horizon
-recorded). It writes `DEMO_EVIDENCE.md` with the transaction hash, ledger,
-accounts, amounts, and explorer and Horizon links for that run.
+A real split already ran on Stellar testnet on 15 December 2026: one atomic
+transaction paying three recipients 7.7777777 XLM in total at 50/30/20
+basis-point shares (3.8888889, 2.3333333, and 1.5555555 XLM), memo
+`SplitOrbit:9384dd3273d5d92e`, ledger 6257367.
+
+- Transaction: `d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985`
+- Explorer: https://stellar.expert/explorer/testnet/tx/d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985
+- Horizon: https://horizon-testnet.stellar.org/transactions/d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985
+- Recheck it yourself: `npm run verify -- d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985`
+- Full record: [DEMO_EVIDENCE.md](DEMO_EVIDENCE.md)
+
+`npm run demo` reruns the whole flow with fresh Friendbot-funded accounts,
+then two independent checks (recipient balance deltas and the payment
+operations Horizon recorded), and writes a fresh `DEMO_EVIDENCE.md`.
 
 The proof is reproducible rather than a one-off screenshot: every demo run
 creates fresh accounts and a fresh transaction and regenerates the evidence
