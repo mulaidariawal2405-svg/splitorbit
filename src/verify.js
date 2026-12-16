@@ -29,18 +29,23 @@ console.log(`Horizon:     ${horizonTxUrl(recorded.hash)}`);
 console.log("\nPayments recorded by Horizon:");
 
 let total = 0n;
+const assetIds = new Set();
 for (const payment of recorded.payments) {
   total += payment.stroops;
-  console.log(`  ${payment.from} -> ${payment.to}  ${payment.amount} XLM`);
+  assetIds.add(payment.assetId);
+  console.log(`  ${payment.from} -> ${payment.to}  ${payment.amount} ${payment.assetCode}`);
 }
-console.log(`Total paid out: ${formatXlm(total)} XLM (${total} stroops)`);
+const onlyAsset = assetIds.size === 1 ? [...assetIds][0] : null;
+console.log(
+  `Total paid out: ${formatXlm(total)} ${onlyAsset === "native" ? "XLM" : (onlyAsset ?? "mixed assets")} (${total} minor units)`,
+);
 
-if (recorded.memo?.startsWith("SplitOrbit:")) {
+if (recorded.memo?.startsWith("SplitOrbit:") && onlyAsset) {
   const allocations = recorded.payments.map((p) => ({
     address: p.to,
     stroops: p.stroops,
   }));
-  const recomputed = receiptMemo(total, allocations);
+  const recomputed = receiptMemo(total, allocations, onlyAsset);
   console.log(
     `\nReceipt memo recomputed from Horizon data: ${recomputed} ` +
       `(matches on-chain memo: ${recomputed === recorded.memo})`,

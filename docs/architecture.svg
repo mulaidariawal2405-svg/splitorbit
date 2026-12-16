@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="300" viewBox="0 0 960 300" font-family="monospace" font-size="15">
+  <rect width="960" height="300" fill="#0b1020"/>
+  <text x="30" y="40" fill="#ffffff" font-size="20" font-weight="bold">SplitOrbit: one atomic Stellar transaction</text>
+  <g fill="#141b33" stroke="#3b82f6" stroke-width="2">
+    <rect x="30" y="80" width="200" height="150" rx="10"/>
+    <rect x="290" y="80" width="200" height="150" rx="10"/>
+    <rect x="550" y="80" width="200" height="150" rx="10"/>
+    <rect x="800" y="80" width="140" height="150" rx="10"/>
+  </g>
+  <g fill="#e5e7eb">
+    <text x="50" y="115">Split plan</text>
+    <text x="50" y="145" fill="#93c5fd">Creator  5000 bps</text>
+    <text x="50" y="170" fill="#93c5fd">Editor   3000 bps</text>
+    <text x="50" y="195" fill="#93c5fd">Producer 2000 bps</text>
+    <text x="310" y="115">Exact allocation</text>
+    <text x="310" y="145" fill="#93c5fd">BigInt stroops</text>
+    <text x="310" y="170" fill="#93c5fd">largest remainder</text>
+    <text x="310" y="195" fill="#93c5fd">sum = total, exact</text>
+    <text x="570" y="115">Preflight</text>
+    <text x="570" y="145" fill="#93c5fd">accounts exist</text>
+    <text x="570" y="170" fill="#93c5fd">trustlines open</text>
+    <text x="570" y="195" fill="#93c5fd">balance + fee</text>
+    <text x="820" y="115">1 tx</text>
+    <text x="820" y="145" fill="#93c5fd">3 payments</text>
+    <text x="820" y="170" fill="#93c5fd">all or none</text>
+    <text x="820" y="195" fill="#93c5fd">receipt memo</text>
+  </g>
+  <g stroke="#f59e0b" stroke-width="3" fill="none">
+    <path d="M235 155 H285"/><path d="M495 155 H545"/><path d="M755 155 H795"/>
+  </g>
+  <text x="30" y="270" fill="#9ca3af">Native XLM or any issued asset. Unsigned XDR + SEP-7 link for wallet signing. Verify from Horizon alone.</text>
+</svg>

@@ -7,7 +7,13 @@ the largest-remainder method in integer stroops, so the parts always sum to
 the whole exactly, down to the last stroop (0.0000001 XLM).
 
 Built for Stellar Hacks: Full Orbit. Live on Stellar testnet, with the
-transaction proof below and a one-command demo anyone can rerun.
+transaction proof below and a one-command demo anyone can rerun. Splits
+work in native XLM or any issued asset (the USDC-shaped path, with
+trustline prechecks), and the payer can sign in their own wallet from an
+unsigned XDR envelope or SEP-7 link, so SplitOrbit never needs a secret
+key for a real payment.
+
+![SplitOrbit architecture](docs/architecture.svg)
 
 ## The problem
 
@@ -40,11 +46,17 @@ smart contract:
    network applies every operation or none of them. A partial split is
    impossible by construction.
 4. The transaction memo carries a receipt id, `SplitOrbit:<hash>`, derived
-   from the total and each recipient address and amount. Anyone can
-   recompute it from Horizon data alone and confirm the recorded payments
-   match the receipt.
+   from the total and each recipient address and amount, plus the asset
+   for issued-asset splits. Anyone can recompute it from Horizon data
+   alone and confirm the recorded payments match the receipt, so a
+   lookalike token with the same amounts cannot pass as the agreed split.
 5. The source account pays the network fee on top of the split total, so
    recipients collectively receive exactly the agreed amount.
+6. Before anything is signed, preflight checks live Horizon state: the
+   source balance covers the total plus fee, every recipient account
+   exists, and every recipient holds an authorized trustline for an
+   issued asset. Problems name the exact recipient to fix, instead of
+   burning a fee on a transaction the network would reject as a whole.
 
 Why no Soroban contract? Because the hard part, atomicity, is already a
 protocol guarantee. A contract would add deployment cost, audit surface,
@@ -85,12 +97,14 @@ Validation happens before anything is signed:
 
 | File | Role |
 | --- | --- |
-| `src/split.js` | Dependency-free core: StrKey validation, XLM parsing and formatting, basis-point allocation with largest-remainder rounding, receipt memo derivation. |
-| `src/stellar.js` | Stellar plumbing: Friendbot funding, building and submitting the atomic multi-operation transaction, reading results back from Horizon. Includes retry logic for transient Horizon failures, and safe resubmission of the identical signed envelope if a submit response is lost. |
-| `src/demo.js` | End-to-end testnet demo with fresh throwaway accounts, balance-delta verification, Horizon verification, and evidence generation. |
-| `src/cli.js` | Offline allocation calculator. Preview an exact split, no keys involved. |
-| `src/verify.js` | Independent verifier. Recomputes the receipt from Horizon data for any SplitOrbit transaction hash. |
+| `src/split.js` | Dependency-free core: StrKey validation, amount parsing and formatting, asset spec parsing, basis-point allocation with largest-remainder rounding, receipt memo derivation. |
+| `src/stellar.js` | Stellar plumbing: a fetch-based Horizon client (works behind proxies, with real timeouts), Friendbot funding, preflight checks, building signed and unsigned split transactions, SEP-7 URIs, trustlines, and reading results back from Horizon. Includes retry logic and safe resubmission of the identical signed envelope if a submit response is lost. |
+| `src/demo.js` | End-to-end testnet demo with fresh throwaway accounts: a native XLM split, then an issued-asset split with trustlines, both verified by balance deltas and Horizon records, with evidence generation. |
+| `src/cli.js` | Allocation calculator and unsigned-transaction builder. Preview an exact split offline, from flags or a JSON plan file, with text or JSON output. With `--source --xdr` it preflights against Horizon and prints the unsigned envelope plus a SEP-7 link for wallet signing. No keys involved. |
+| `src/verify.js` | Independent verifier. Recomputes the receipt from Horizon data for any SplitOrbit transaction hash, native or issued asset. |
 | `test/split.test.js` | Unit tests for rounding, validation, parsing, and receipt derivation. |
+| `test/asset.test.js` | Unit tests for asset specs, asset-committed receipts, unsigned envelopes, SEP-7 URIs, and preflight behavior. |
+| `examples/plan.json` | A ready-to-run split plan for the CLI. |
 
 ## How to run
 
@@ -100,15 +114,29 @@ accounts whose secret keys exist only in process memory.
 
 ```bash
 npm install
-npm test        # unit tests
-npm run demo    # live testnet split, verified two ways, writes DEMO_EVIDENCE.md
+npm test        # 27 unit tests
+npm run demo    # live testnet splits, native and issued asset, writes DEMO_EVIDENCE.md
 ```
 
-Preview a split offline:
+Preview a split offline, from flags or a JSON plan file:
 
 ```bash
 npm run split -- --amount 7.7777777 \
   --to G...:5000:Creator,G...:3000:Editor,G...:2000:Producer
+
+npm run split -- --plan examples/plan.json --json
+```
+
+An issued asset is named `CODE:ISSUER`, for example
+`--asset USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`.
+Amounts keep 7 decimal places, so allocation stays exact in minor units.
+
+Build the unsigned transaction for the payer to sign in their own wallet.
+This preflights against Horizon first, then prints the XDR envelope and a
+SEP-7 link. No secret key is involved:
+
+```bash
+npm run split -- --plan examples/plan.json --source G... --xdr
 ```
 
 Verify any SplitOrbit transaction from Horizon data alone:
@@ -119,37 +147,55 @@ npm run verify -- <transaction-hash>
 
 ## Testnet proof
 
-A real split already ran on Stellar testnet on 15 December 2026: one atomic
-transaction paying three recipients 7.7777777 XLM in total at 50/30/20
-basis-point shares (3.8888889, 2.3333333, and 1.5555555 XLM), memo
-`SplitOrbit:9384dd3273d5d92e`, ledger 6257367.
+Two real splits ran on Stellar testnet on 16 December 2026, in one demo
+run with fresh throwaway accounts.
 
-- Transaction: `d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985`
-- Explorer: https://stellar.expert/explorer/testnet/tx/d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985
-- Horizon: https://horizon-testnet.stellar.org/transactions/d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985
-- Recheck it yourself: `npm run verify -- d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985`
+Native XLM: one atomic transaction paying three recipients 7.7777777 XLM
+in total at 50/30/20 basis-point shares (3.8888889, 2.3333333, and
+1.5555555 XLM), memo `SplitOrbit:672c7d2d44862101`, ledger 6273180.
+
+- Transaction: `35bf54a58962ea6b08c1ec39dd38e42692a916e556fa645e181628f034c84423`
+- Explorer: https://stellar.expert/explorer/testnet/tx/35bf54a58962ea6b08c1ec39dd38e42692a916e556fa645e181628f034c84423
+- Recheck it yourself: `npm run verify -- 35bf54a58962ea6b08c1ec39dd38e42692a916e556fa645e181628f034c84423`
+
+Issued asset: the same run issued a SPLIT test asset, opened trustlines,
+and split 99.9999999 SPLIT at 50/30/20 (49.9999999, 30.0000000, and
+20.0000000 SPLIT) in one atomic transaction, memo
+`SplitOrbit:f68bd7d0f3ead078`, ledger 6273187. This is the path an issued
+asset such as USDC takes, with trustline preflight before signing.
+
+- Transaction: `f626d3fd9a158cbad5c901594bd3dd93ffca45986380c4bcd8052f820c14eb26`
+- Explorer: https://stellar.expert/explorer/testnet/tx/f626d3fd9a158cbad5c901594bd3dd93ffca45986380c4bcd8052f820c14eb26
+- Recheck it yourself: `npm run verify -- f626d3fd9a158cbad5c901594bd3dd93ffca45986380c4bcd8052f820c14eb26`
 - Full record: [DEMO_EVIDENCE.md](DEMO_EVIDENCE.md)
 
+The first proof from 15 December 2026 still verifies too:
+`npm run verify -- d4cc31917afe93551fbc3163ea2c68cf282e42eeefa299acc17203efa00fb985`
+(ledger 6257367, memo `SplitOrbit:9384dd3273d5d92e`).
+
 `npm run demo` reruns the whole flow with fresh Friendbot-funded accounts,
-then two independent checks (recipient balance deltas and the payment
-operations Horizon recorded), and writes a fresh `DEMO_EVIDENCE.md`.
+preflight checks, then two independent checks per split (recipient
+balance deltas and the payment operations Horizon recorded), and writes a
+fresh `DEMO_EVIDENCE.md`.
 
 The proof is reproducible rather than a one-off screenshot: every demo run
-creates fresh accounts and a fresh transaction and regenerates the evidence
-file, and `npm run verify -- <hash>` rechecks any recorded split from
-Horizon data alone, including recomputing the receipt memo.
+creates fresh accounts and fresh transactions and regenerates the
+evidence file, and `npm run verify -- <hash>` rechecks any recorded split
+from Horizon data alone, including recomputing the receipt memo.
 
 ## Honest limitations
 
-- **Testnet demo, native XLM only.** The allocation core is asset-agnostic
-  (it works in integer minor units), but the transaction builder currently
-  sends native XLM. Issued assets such as USDC need trustline checks per
-  recipient before submission, which is roadmap work, not done yet.
-- **Recipients must already have accounts.** A payment operation cannot
-  create an account. Supporting brand-new recipients means mixing
-  create-account operations (minimum 1 XLM each) into the transaction,
-  which changes the split semantics for small amounts and needs a product
-  decision, not just code.
+- **Testnet only so far.** Native XLM and issued assets both work on
+  testnet, proven above. Mainnet needs a network switch, a fee-market
+  check under congestion, and review before real funds move. The demo
+  issues its own SPLIT test asset; a mainnet USDC split uses the same code
+  path with the real issuer, but that exact asset has not been run.
+- **Recipients must already have accounts, and trustlines for issued
+  assets.** A payment operation cannot create an account. Preflight names
+  exactly who is missing what before signing. Supporting brand-new
+  recipients means mixing create-account operations (minimum 1 XLM each)
+  into the transaction, which changes the split semantics for small
+  amounts and needs a product decision, not just code.
 - **100 recipients maximum** per split, set by the Stellar operation
   limit. Larger splits would need several transactions and would lose
   single-transaction atomicity.
@@ -161,15 +207,14 @@ Horizon data alone, including recomputing the receipt memo.
 
 ## Roadmap
 
-1. Issued-asset support (USDC first) with per-recipient trustline prechecks
-   that fail before signing, with the exact recipient named.
-2. Recipient onboarding: optional create-account operations for new
-   recipients, with the minimum-balance cost shown in the preview.
-3. SEP-7 transaction URIs, so a split can be shared as a link or QR code
-   and signed in the payer's own wallet.
-4. A Soroban split contract for recurring and pull-based splits, where a
+1. Recipient onboarding: optional create-account operations for new
+   recipients, with the minimum-balance cost shown in the preview, and
+   guided trustline setup for issued assets.
+2. QR rendering of the SEP-7 link, so a split can be shared as a code the
+   payer scans with their wallet.
+3. A Soroban split contract for recurring and pull-based splits, where a
    contract genuinely adds capability over native operations.
-5. Web UI on top of the same core, then a mainnet release after review.
+4. Web UI on top of the same core, then a mainnet release after review.
 
 ## License
 

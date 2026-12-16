@@ -1,7 +1,7 @@
 {
   "name": "splitorbit",
-  "version": "0.1.0",
-  "description": "Atomic revenue-split payments on Stellar: one multi-operation transaction, exact basis-point allocation down to the last stroop.",
+  "version": "0.2.0",
+  "description": "Atomic revenue-split payments on Stellar: one multi-operation transaction, exact basis-point allocation in native XLM or any issued asset, preflight checks, unsigned XDR and SEP-7 wallet signing.",
   "type": "module",
   "license": "MIT",
   "engines": {

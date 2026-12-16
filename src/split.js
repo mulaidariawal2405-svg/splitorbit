@@ -104,6 +104,52 @@ export function formatXlm(stroops) {
   return `${whole}.${fraction}`;
 }
 
+// --- Assets ------------------------------------------------------------------
+// A split can pay native XLM or any issued Stellar asset. Issued assets are
+// named CODE:ISSUER, for example USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN.
+// Amounts still use 7 decimal places, so the same stroop-exact allocation
+// core applies unchanged. Recipients of an issued asset need a trustline,
+// which the preflight in stellar.js checks before anything is signed.
+
+export const NATIVE_ASSET_ID = "native";
+
+/**
+ * Parse an asset spec: "native" (or "XLM") for the native asset, or
+ * "CODE:ISSUER" for an issued asset. Asset codes are 1 to 12 alphanumeric
+ * characters, per Stellar rules. Returns { type, code, issuer, id } where
+ * id is the canonical string used in receipts and JSON output.
+ */
+export function parseAssetSpec(spec) {
+  if (spec && typeof spec === "object" && (spec.type === "native" || spec.type === "issued")) {
+    // Already parsed; revalidate by round-tripping through the string form.
+    return spec.type === "native"
+      ? { type: "native", code: "XLM", issuer: null, id: NATIVE_ASSET_ID }
+      : parseAssetSpec(`${spec.code}:${spec.issuer}`);
+  }
+  if (spec === undefined || spec === null || spec === "" || spec === "native" || spec === "XLM") {
+    return { type: "native", code: "XLM", issuer: null, id: NATIVE_ASSET_ID };
+  }
+  if (typeof spec !== "string") {
+    throw new SplitError(`asset spec must be a string, got ${typeof spec}`);
+  }
+  const parts = spec.split(":");
+  if (parts.length !== 2) {
+    throw new SplitError(
+      `invalid asset "${spec}": use "native" or "CODE:ISSUER"`,
+    );
+  }
+  const [code, issuer] = parts;
+  if (!/^[A-Za-z0-9]{1,12}$/.test(code)) {
+    throw new SplitError(
+      `invalid asset code "${code}": 1 to 12 alphanumeric characters`,
+    );
+  }
+  if (!isValidStellarAddress(issuer)) {
+    throw new SplitError(`invalid asset issuer address: ${issuer}`);
+  }
+  return { type: "issued", code, issuer, id: `${code}:${issuer}` };
+}
+
 // --- Allocation --------------------------------------------------------------
 
 /**
@@ -231,8 +277,13 @@ export function allocate(totalStroops, recipients, options = {}) {
  * alone and compare it with the memo. Fits Stellar's 28-byte text memo
  * limit with room to spare.
  */
-export function receiptMemo(totalStroops, allocations) {
+export function receiptMemo(totalStroops, allocations, assetId = NATIVE_ASSET_ID) {
+  // Native receipts keep the original canonical form, so transactions made
+  // before issued-asset support still verify. Issued-asset receipts also
+  // commit to the asset, so a payment in a lookalike token with the same
+  // amounts cannot pass as the agreed split.
   const canonical = [
+    ...(assetId === NATIVE_ASSET_ID ? [] : [`asset:${assetId}`]),
     `total:${totalStroops}`,
     ...allocations.map((a) => `${a.address}:${a.stroops}`),
   ].join("|");

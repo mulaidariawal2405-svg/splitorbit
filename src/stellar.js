@@ -3,22 +3,115 @@
 // Horizon for independent verification.
 
 import {
+  Account,
   Asset,
   BASE_FEE,
-  Horizon,
   Memo,
   Networks,
   Operation,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
-import { parseXlm, receiptMemo } from "./split.js";
+import { parseAssetSpec, parseXlm, receiptMemo } from "./split.js";
 
 export const HORIZON_TESTNET_URL = "https://horizon-testnet.stellar.org";
 export const FRIENDBOT_URL = "https://friendbot.stellar.org";
 export const NETWORK_PASSPHRASE = Networks.TESTNET;
 
 export function testnetServer() {
-  return new Horizon.Server(HORIZON_TESTNET_URL);
+  return new FetchHorizonServer(HORIZON_TESTNET_URL);
+}
+
+/**
+ * Minimal Horizon client over the global fetch API.
+ *
+ * The SDK's bundled Horizon transport does not honor proxy environment
+ * variables, so in proxied environments (CI runners, sandboxes, corporate
+ * networks) every call hangs while plain fetch works. This client covers
+ * exactly the calls SplitOrbit makes, with real request timeouts, and
+ * returns the same shapes the rest of the code already consumes. Errors
+ * carry response.status and response.data, matching the SDK convention the
+ * retry logic checks.
+ */
+export class FetchHorizonServer {
+  constructor(baseUrl) {
+    this.baseUrl = baseUrl.replace(/\/$/, "");
+  }
+
+  async #request(path, options = {}) {
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      ...options,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const error = new Error(`Horizon HTTP ${response.status} for ${path}`);
+      error.response = { status: response.status, data };
+      throw error;
+    }
+    return data;
+  }
+
+  async loadAccount(address) {
+    const data = await this.#request(`/accounts/${encodeURIComponent(address)}`);
+    return new HorizonAccount(data);
+  }
+
+  async submitTransaction(transaction) {
+    const body = new URLSearchParams({ tx: transaction.toXDR() });
+    return this.#request("/transactions", { method: "POST", body });
+  }
+
+  transactions() {
+    const server = this;
+    return {
+      transaction(hash) {
+        return {
+          call: () => server.#request(`/transactions/${encodeURIComponent(hash)}`),
+        };
+      },
+    };
+  }
+
+  operations() {
+    const server = this;
+    return {
+      forTransaction(hash) {
+        return {
+          limit() {
+            return {
+              call: async () => {
+                const data = await server.#request(
+                  `/transactions/${encodeURIComponent(hash)}/operations?limit=100`,
+                );
+                return { records: data._embedded?.records ?? [] };
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+}
+
+/** Account shape TransactionBuilder expects, backed by Horizon JSON. */
+class HorizonAccount {
+  constructor(data) {
+    this.account_id = data.account_id;
+    this.balances = data.balances;
+    this.sequence = data.sequence;
+  }
+
+  accountId() {
+    return this.account_id;
+  }
+
+  sequenceNumber() {
+    return this.sequence;
+  }
+
+  incrementSequenceNumber() {
+    this.sequence = (BigInt(this.sequence) + 1n).toString();
+  }
 }
 
 export function explorerTxUrl(hash) {
@@ -45,12 +138,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 function withTimeout(label, promise, ms) {
   promise.catch(() => {});
-  return Promise.race([
-    promise,
-    sleep(ms).then(() => {
-      throw new Error(`${label} timed out after ${ms}ms`);
-    }),
-  ]);
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function withRetry(label, fn, attempts = 4) {
@@ -107,10 +199,109 @@ export async function waitForAccount(server, address, attempts = 15) {
 
 /** Native XLM balance of an account, in stroops. */
 export async function nativeBalanceStroops(server, address) {
+  return assetBalanceStroops(server, address, "native");
+}
+
+/** SDK Asset object for an asset spec string or parsed asset. */
+export function assetFromSpec(spec) {
+  const asset = typeof spec === "string" || spec == null ? parseAssetSpec(spec) : spec;
+  return asset.type === "native" ? Asset.native() : new Asset(asset.code, asset.issuer);
+}
+
+/**
+ * Balance of one asset on an account, in minor units (stroops for XLM).
+ * Returns null when the account has no trustline for an issued asset, which
+ * is exactly the state preflight needs to distinguish from a zero balance.
+ */
+export async function assetBalanceStroops(server, address, spec) {
+  const asset = typeof spec === "string" || spec == null ? parseAssetSpec(spec) : spec;
   const account = await loadAccount(server, address);
-  const native = account.balances.find((b) => b.asset_type === "native");
-  if (!native) throw new Error(`account ${address} has no native balance`);
-  return parseXlm(native.balance);
+  const balance = account.balances.find((b) =>
+    asset.type === "native"
+      ? b.asset_type === "native"
+      : b.asset_code === asset.code && b.asset_issuer === asset.issuer,
+  );
+  if (!balance) return null;
+  return parseXlm(balance.balance);
+}
+
+/**
+ * Check a split against live Horizon state before anything is signed.
+ * Catches the failures that would otherwise burn a fee on a transaction the
+ * network rejects as a whole: a recipient account that does not exist yet,
+ * a missing trustline for an issued asset, and a source balance that cannot
+ * cover the split plus the network fee. Returns a list of human-readable
+ * problems, empty when the split is safe to submit. The exact recipient is
+ * named in every problem, so the payer knows who to fix.
+ */
+export async function preflightSplit({ server, sourceAddress, totalStroops, allocations, asset: spec }) {
+  const asset = typeof spec === "string" || spec == null ? parseAssetSpec(spec) : spec;
+  const problems = [];
+  const feeStroops = BigInt(BASE_FEE) * BigInt(allocations.length);
+
+  let source;
+  try {
+    source = await loadAccount(server, sourceAddress);
+  } catch (error) {
+    if (error?.response?.status === 404) {
+      return [`source account ${sourceAddress} does not exist on this network`];
+    }
+    throw error;
+  }
+  const sourceBalance = source.balances.find((b) =>
+    asset.type === "native"
+      ? b.asset_type === "native"
+      : b.asset_code === asset.code && b.asset_issuer === asset.issuer,
+  );
+  if (!sourceBalance) {
+    problems.push(
+      `source account has no trustline for ${asset.id}, so it cannot hold or send it`,
+    );
+  } else if (parseXlm(sourceBalance.balance) < totalStroops) {
+    problems.push(
+      `source balance ${sourceBalance.balance} ${asset.code} is below the split total`,
+    );
+  } else if (
+    asset.type === "native" &&
+    parseXlm(sourceBalance.balance) < totalStroops + feeStroops
+  ) {
+    problems.push("source balance cannot cover the split total plus the network fee");
+  }
+  if (asset.type !== "native") {
+    const native = source.balances.find((b) => b.asset_type === "native");
+    if (!native || parseXlm(native.balance) < feeStroops) {
+      problems.push("source account cannot cover the network fee in XLM");
+    }
+  }
+
+  for (const allocation of allocations) {
+    const who = allocation.label
+      ? `${allocation.label} (${allocation.address})`
+      : allocation.address;
+    let account;
+    try {
+      account = await loadAccount(server, allocation.address);
+    } catch (error) {
+      if (error?.response?.status === 404) {
+        problems.push(
+          `recipient ${who} has no account on this network yet; a payment cannot create one`,
+        );
+        continue;
+      }
+      throw error;
+    }
+    if (asset.type !== "native") {
+      const trustline = account.balances.find(
+        (b) => b.asset_code === asset.code && b.asset_issuer === asset.issuer,
+      );
+      if (!trustline) {
+        problems.push(`recipient ${who} has no trustline for ${asset.id}`);
+      } else if (trustline.is_authorized === false) {
+        problems.push(`recipient ${who} trustline for ${asset.id} is not authorized`);
+      }
+    }
+  }
+  return problems;
 }
 
 /**
@@ -127,12 +318,29 @@ export async function buildSplitTransaction({
   sourceKeypair,
   totalStroops,
   allocations,
+  asset: spec,
   timeoutSeconds = 180,
 }) {
   const source = await waitForAccount(server, sourceKeypair.publicKey());
-  const memo = receiptMemo(totalStroops, allocations);
+  const transaction = buildSplitFromAccount({
+    sourceAccount: source,
+    totalStroops,
+    allocations,
+    asset: spec,
+    timeoutSeconds,
+  });
+  transaction.sign(sourceKeypair);
+  return {
+    transaction,
+    memo: receiptMemo(totalStroops, allocations, parseAssetSpec(spec).id),
+    hash: transaction.hash().toString("hex"),
+  };
+}
 
-  const builder = new TransactionBuilder(source, {
+function buildSplitFromAccount({ sourceAccount, totalStroops, allocations, asset: spec, timeoutSeconds = 180 }) {
+  const asset = parseAssetSpec(spec);
+  const memo = receiptMemo(totalStroops, allocations, asset.id);
+  const builder = new TransactionBuilder(sourceAccount, {
     fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   });
@@ -140,25 +348,74 @@ export async function buildSplitTransaction({
     builder.addOperation(
       Operation.payment({
         destination: allocation.address,
-        asset: Asset.native(),
+        asset: assetFromSpec(asset),
         amount: allocation.xlm,
       }),
     );
   }
-  const transaction = builder
-    .addMemo(Memo.text(memo))
-    .setTimeout(timeoutSeconds)
-    .build();
-  transaction.sign(sourceKeypair);
-  return { transaction, memo, hash: transaction.hash().toString("hex") };
+  return builder.addMemo(Memo.text(memo)).setTimeout(timeoutSeconds).build();
 }
 
-export async function submitSplit({ server, sourceKeypair, totalStroops, allocations }) {
+/**
+ * Build the split as an UNSIGNED transaction envelope. The payer reviews and
+ * signs it in their own wallet, so SplitOrbit never needs a secret key for
+ * a real payment. `sequence` is the source account's current sequence number
+ * from Horizon; the transaction consumes sequence + 1 when submitted.
+ */
+export function buildUnsignedSplit({ sourceAddress, sequence, totalStroops, allocations, asset: spec, timeoutSeconds = 180 }) {
+  const asset = parseAssetSpec(spec);
+  const transaction = buildSplitFromAccount({
+    sourceAccount: new Account(sourceAddress, String(sequence)),
+    totalStroops,
+    allocations,
+    asset,
+    timeoutSeconds,
+  });
+  return {
+    xdr: transaction.toXDR(),
+    memo: receiptMemo(totalStroops, allocations, asset.id),
+    hash: transaction.hash().toString("hex"),
+    feeStroops: BigInt(BASE_FEE) * BigInt(allocations.length),
+  };
+}
+
+/**
+ * SEP-7 transaction URI for an unsigned split envelope. A wallet that
+ * handles web+stellar links opens it, shows the payer exactly what will be
+ * paid, and signs only after the payer approves.
+ */
+export function sep7TxUri(xdr, { networkPassphrase = NETWORK_PASSPHRASE, message } = {}) {
+  const params = new URLSearchParams({ xdr, network_passphrase: networkPassphrase });
+  if (message) params.set("msg", message.slice(0, 300));
+  return `web+stellar:tx?${params.toString()}`;
+}
+
+/** Open a trustline for an issued asset, signed by the account itself. */
+export async function openTrustline({ server, keypair, asset: spec }) {
+  const account = await waitForAccount(server, keypair.publicKey());
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(Operation.changeTrust({ asset: assetFromSpec(spec) }))
+    .setTimeout(180)
+    .build();
+  transaction.sign(keypair);
+  const result = await withTimeout(
+    "submitTransaction",
+    server.submitTransaction(transaction, { skipMemoRequiredCheck: true }),
+    70_000,
+  );
+  return { hash: result.hash, ledger: result.ledger };
+}
+
+export async function submitSplit({ server, sourceKeypair, totalStroops, allocations, asset: spec }) {
   const { transaction, memo, hash } = await buildSplitTransaction({
     server,
     sourceKeypair,
     totalStroops,
     allocations,
+    asset: spec,
   });
 
   // A network failure during submission is ambiguous: the transaction may
@@ -185,7 +442,7 @@ export async function submitSplit({ server, sourceKeypair, totalStroops, allocat
       if (status && status < 500) {
         const recorded = await findTransaction(server, hash);
         if (recorded?.successful) {
-          return { hash, ledger: recorded.ledger_attr, memo };
+          return { hash, ledger: (recorded.ledger_attr ?? recorded.ledger), memo };
         }
         throw error;
       }
@@ -194,9 +451,15 @@ export async function submitSplit({ server, sourceKeypair, totalStroops, allocat
   }
   const recorded = await findTransaction(server, hash);
   if (recorded?.successful) {
-    return { hash, ledger: recorded.ledger_attr, memo };
+    return { hash, ledger: (recorded.ledger_attr ?? recorded.ledger), memo };
   }
   throw new Error(`submitTransaction failed after retries: ${lastError.message}`);
+}
+
+/** Current sequence number of an account, for building unsigned envelopes. */
+export async function accountSequence(server, address) {
+  const account = await loadAccount(server, address);
+  return account.sequenceNumber();
 }
 
 async function findTransaction(server, hash) {
@@ -228,13 +491,17 @@ export async function fetchSplitFromHorizon(server, hash) {
       from: op.from,
       to: op.to,
       assetType: op.asset_type,
+      assetCode: op.asset_type === "native" ? "XLM" : op.asset_code,
+      assetIssuer: op.asset_type === "native" ? null : op.asset_issuer,
+      assetId:
+        op.asset_type === "native" ? "native" : `${op.asset_code}:${op.asset_issuer}`,
       amount: op.amount,
       stroops: parseXlm(op.amount),
     }));
   return {
     hash: transaction.hash,
     successful: transaction.successful,
-    ledger: transaction.ledger_attr,
+    ledger: transaction.ledger_attr ?? transaction.ledger,
     memo: transaction.memo ?? null,
     operationCount: transaction.operation_count,
     feeChargedStroops: BigInt(transaction.fee_charged),

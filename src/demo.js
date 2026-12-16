@@ -13,17 +13,23 @@
 //   4. Submits the split as a single atomic multi-operation transaction.
 //   5. Verifies the result two independent ways: recipient balance deltas,
 //      and the payment operations Horizon recorded for the transaction.
-//   6. Writes DEMO_EVIDENCE.md with the transaction hash and links.
+//   6. Repeats the split in a freshly issued test asset (SPLIT), with
+//      trustlines and preflight checks, proving the issued-asset path that
+//      a USDC split would take.
+//   7. Writes DEMO_EVIDENCE.md with both transaction hashes and links.
 
 import { writeFile } from "node:fs/promises";
 import { Keypair } from "@stellar/stellar-sdk";
 import { allocate, formatXlm, parseXlm } from "./split.js";
 import {
+  assetBalanceStroops,
   explorerTxUrl,
   fetchSplitFromHorizon,
   fundWithFriendbot,
   horizonTxUrl,
   nativeBalanceStroops,
+  openTrustline,
+  preflightSplit,
   submitSplit,
   testnetServer,
   waitForAccount,
@@ -84,6 +90,16 @@ async function main() {
     balancesBefore.set(r.keypair.publicKey(), await nativeBalanceStroops(server, r.keypair.publicKey()));
   }
 
+  const nativeProblems = await preflightSplit({
+    server,
+    sourceAddress: source.publicKey(),
+    totalStroops,
+    allocations,
+    asset: "native",
+  });
+  if (nativeProblems.length > 0) fail(`preflight failed: ${nativeProblems.join("; ")}`);
+  console.log("\nPreflight passed: source balance, recipient accounts, and fee all check out.");
+
   console.log("\nSubmitting one atomic transaction with 3 payment operations...");
   const { hash, ledger, memo } = await submitSplit({
     server,
@@ -130,14 +146,129 @@ async function main() {
       `(paid by source, on top of the split), memo matches. OK`,
   );
 
-  const evidence = buildEvidence({ source, allocations, totalStroops, hash, ledger, memo, recorded });
+  // Phase 2: the same split in an issued asset. A fresh issuer creates the
+  // SPLIT test asset, source and recipients open trustlines, the issuer
+  // funds the source, and the split lands as one atomic transaction again.
+  // This is the USDC-shaped path: trustlines checked before signing, exact
+  // minor-unit allocation, receipt memo committing to the asset.
+  console.log("\nPhase 2: issued-asset split (SPLIT test asset)...");
+  const issuer = Keypair.random();
+  await fundWithFriendbot(issuer.publicKey());
+  await waitForAccount(server, issuer.publicKey());
+  const assetSpec = `SPLIT:${issuer.publicKey()}`;
+  console.log(`Issuer account:    ${issuer.publicKey()}`);
+  console.log(`Asset:             ${assetSpec}`);
+  for (const keypair of [source, ...recipients.map((r) => r.keypair)]) {
+    await openTrustline({ server, keypair, asset: assetSpec });
+  }
+  console.log("Trustlines opened for source and all recipients.");
+
+  const issueTotal = parseXlm("1000");
+  await submitSplit({
+    server,
+    sourceKeypair: issuer,
+    totalStroops: issueTotal,
+    allocations: allocate(issueTotal, [
+      { address: source.publicKey(), bps: 10000, label: "Source funding" },
+    ]),
+    asset: assetSpec,
+  });
+  console.log("Issuer funded the source with 1000 SPLIT.");
+
+  const assetTotalXlm = "99.9999999";
+  const assetTotal = parseXlm(assetTotalXlm);
+  const assetAllocations = allocate(
+    assetTotal,
+    recipients.map((r) => ({
+      address: r.keypair.publicKey(),
+      bps: r.bps,
+      label: r.label,
+    })),
+  );
+  const assetProblems = await preflightSplit({
+    server,
+    sourceAddress: source.publicKey(),
+    totalStroops: assetTotal,
+    allocations: assetAllocations,
+    asset: assetSpec,
+  });
+  if (assetProblems.length > 0) fail(`asset preflight failed: ${assetProblems.join("; ")}`);
+  console.log("Asset preflight passed: trustlines and balances check out.");
+
+  const assetBalancesBefore = new Map();
+  for (const r of recipients) {
+    assetBalancesBefore.set(
+      r.keypair.publicKey(),
+      await assetBalanceStroops(server, r.keypair.publicKey(), assetSpec),
+    );
+  }
+  const assetResult = await submitSplit({
+    server,
+    sourceKeypair: source,
+    totalStroops: assetTotal,
+    allocations: assetAllocations,
+    asset: assetSpec,
+  });
+  console.log(`Asset split hash:  ${assetResult.hash}`);
+  console.log(`Ledger:            ${assetResult.ledger}`);
+  console.log(`Memo (receipt):    ${assetResult.memo}`);
+  console.log(`Explorer:          ${explorerTxUrl(assetResult.hash)}`);
+
+  for (const allocation of assetAllocations) {
+    const after = await assetBalanceStroops(server, allocation.address, assetSpec);
+    const delta = after - assetBalancesBefore.get(allocation.address);
+    const ok = delta === allocation.stroops;
+    console.log(
+      `  ${allocation.label.padEnd(9)} expected +${allocation.xlm} SPLIT, observed +${formatXlm(delta)} SPLIT  ${ok ? "OK" : "MISMATCH"}`,
+    );
+    if (!ok) fail(`asset balance delta mismatch for ${allocation.label}`);
+  }
+  const assetRecorded = await fetchSplitFromHorizon(server, assetResult.hash);
+  if (!assetRecorded.successful) fail("Horizon reports the asset split as unsuccessful");
+  if (assetRecorded.memo !== assetResult.memo) fail("asset memo mismatch");
+  for (const allocation of assetAllocations) {
+    const payment = assetRecorded.payments.find((p) => p.to === allocation.address);
+    if (!payment || payment.stroops !== allocation.stroops || payment.assetId !== assetSpec) {
+      fail(`Horizon asset payment mismatch for ${allocation.label}`);
+    }
+  }
+  console.log(
+    `  ${assetRecorded.payments.length} SPLIT payments recorded by Horizon, memo matches. OK`,
+  );
+
+  const evidence = buildEvidence({
+    source,
+    allocations,
+    totalStroops,
+    hash,
+    ledger,
+    memo,
+    recorded,
+    assetSplit: {
+      issuer: issuer.publicKey(),
+      assetSpec,
+      totalXlm: assetTotalXlm,
+      totalStroops: assetTotal,
+      allocations: assetAllocations,
+      hash: assetResult.hash,
+      ledger: assetResult.ledger,
+      memo: assetResult.memo,
+      recorded: assetRecorded,
+    },
+  });
   const evidencePath = new URL("../DEMO_EVIDENCE.md", import.meta.url);
   await writeFile(evidencePath, evidence);
   console.log("\nAll checks passed. Evidence written to DEMO_EVIDENCE.md");
 }
 
-function buildEvidence({ source, allocations, totalStroops, hash, ledger, memo, recorded }) {
+function buildEvidence({ source, allocations, totalStroops, hash, ledger, memo, recorded, assetSplit }) {
   const rows = allocations
+    .map(
+      (a) =>
+        `| ${a.label} | \`${a.address}\` | ${a.bps} | ${a.xlm} | ${a.stroops} |`,
+    )
+    .join("\n");
+  const assetRows = assetSplit.allocations
     .map(
       (a) =>
         `| ${a.label} | \`${a.address}\` | ${a.bps} | ${a.xlm} | ${a.stroops} |`,
@@ -173,6 +304,33 @@ Verification performed by the demo run:
 3. Horizon recorded one successful transaction with ${recorded.operationCount} payment
    operations matching the allocations, from the source account, carrying
    the receipt memo.
+4. Preflight checked source balance, recipient accounts, and fee before
+   signing, and found no problems.
+
+## Issued-asset split
+
+The same run then issued a test asset and split it the same way. This is
+the path an issued asset such as USDC takes, with trustlines checked
+before signing and a receipt memo that commits to the asset.
+
+- Asset: \`${assetSplit.assetSpec}\`
+- Issuer account: \`${assetSplit.issuer}\`
+- Total split: ${assetSplit.totalXlm} SPLIT (${assetSplit.totalStroops} minor units)
+- Transaction hash: \`${assetSplit.hash}\`
+- Ledger: ${assetSplit.ledger}
+- Operations in the single transaction: ${assetSplit.recorded.operationCount}
+- Fee charged: ${assetSplit.recorded.feeChargedStroops} stroops of XLM (paid by the source)
+- Memo receipt: \`${assetSplit.memo}\`
+- Explorer: ${explorerTxUrl(assetSplit.hash)}
+- Horizon: ${horizonTxUrl(assetSplit.hash)}
+- Recheck it yourself: \`npm run verify -- ${assetSplit.hash}\`
+
+| Recipient | Address | Basis points | SPLIT received | Minor units received |
+| --- | --- | ---: | ---: | ---: |
+${assetRows}
+
+Trustline balances increased by exactly the allocated amounts, and Horizon
+recorded the payments in the issued asset, carrying the receipt memo.
 `;
 }
 
