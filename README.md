@@ -13,6 +13,10 @@ trustline prechecks), and the payer can sign in their own wallet from an
 unsigned XDR envelope or SEP-7 link, so SplitOrbit never needs a secret
 key for a real payment.
 
+Demo video: https://youtu.be/Flmmu8cd1Jo
+
+DoraHacks BUIDL: https://dorahacks.io/build/55054
+
 ![SplitOrbit architecture](docs/architecture.svg)
 
 ## The problem
